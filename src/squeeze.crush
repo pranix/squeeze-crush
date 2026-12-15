@@ -1,0 +1,71 @@
+// squeeze.crush -- library surface of native squeeze.
+//
+// The implementation lives in src/cli.crush (the capsule entry):
+// the package is named "squeeze", so `import squeeze` resolves to
+// the entry file and cli.crush cannot import this module without an
+// import cycle (probed on Crush 0.13.0). This module re-exports the
+// pub helpers for consumers running with src/ on the import path
+// (`import squeeze { upsert_dependency }` with -L src) and for the
+// unit tests. Depending on the capsule itself also works: the
+// entry's pub functions are the same helpers.
+//
+// Capabilities (of the helpers that touch the world): fs.exists,
+// fs.is_file, fs.list, fs.mkdir, fs.read, fs.write, process.exec.
+
+import cli { nl, sorted, join_path, dirname, import_name, exec_in, load_manifest, upsert_dependency, remove_dependency, render_manifest, remove_lock_entry, parse_resolved, global_help, command_help }
+
+pub fn squeeze_nl() {
+    return nl()
+}
+
+pub fn squeeze_sorted(arr) {
+    return sorted(arr)
+}
+
+pub fn squeeze_join_path(dir, name) {
+    return join_path(dir, name)
+}
+
+pub fn squeeze_dirname(path) {
+    return dirname(path)
+}
+
+pub fn squeeze_import_name(name) {
+    return import_name(name)
+}
+
+pub fn squeeze_exec_in(dir, argv) {
+    return exec_in(dir, argv)
+}
+
+pub fn squeeze_load_manifest(root) {
+    return load_manifest(root)
+}
+
+pub fn squeeze_upsert_dependency(doc, dep) {
+    return upsert_dependency(doc, dep)
+}
+
+pub fn squeeze_remove_dependency(doc, name) {
+    return remove_dependency(doc, name)
+}
+
+pub fn squeeze_render_manifest(doc) {
+    return render_manifest(doc)
+}
+
+pub fn squeeze_remove_lock_entry(text, name) {
+    return remove_lock_entry(text, name)
+}
+
+pub fn squeeze_parse_resolved(output) {
+    return parse_resolved(output)
+}
+
+pub fn squeeze_global_help() {
+    return global_help()
+}
+
+pub fn squeeze_command_help(cmd) {
+    return command_help(cmd)
+}

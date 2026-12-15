@@ -1,0 +1,1087 @@
+// cli.crush -- squeeze, native: the cargo-shaped command surface for
+// Crush packages, written in Crush.
+//
+// squeeze is the front door; crush-pkg is the engine underneath.
+// This native version orchestrates crush-pkg + crush-run (+ polish
+// for fmt/lint) through process.exec and does scaffolding checks and
+// manifest edits itself, mirroring nixpt/squeeze (the Rust tool).
+//
+// Why the implementation lives in the entry file: the package is
+// named "squeeze", so `import squeeze` resolves to this entry and
+// src/squeeze.crush cannot be imported from here (import cycle,
+// probed on 0.13.0). src/squeeze.crush re-exports the pub helpers
+// below for -L consumers and the unit tests.
+//
+// Capabilities: process.exec, fs.exists, fs.is_file, fs.list,
+// fs.mkdir, fs.read, fs.write. Run from the package root (or pass
+// --dir DIR) with a --fs-root that covers it, e.g.:
+//   crush-run run --process --fs --fs-root . -L src -L <toml>/src \
+//     src/cli.crush -- run -- --help
+//
+// Exit codes: 0 success, 1 failure, 2 usage. `run` (and bare
+// squeeze) pass the program's exit code through. Status lines go to
+// stderr; program output goes to stdout. Child output is captured
+// and printed after completion (process.exec cannot stream).
+
+import toml
+
+fn err(msg) -> any {
+    return msg
+}
+
+pub fn nl() {
+    return str.chr(10)
+}
+
+fn is_error(v) {
+    if conv.type_of(v) != "string" { return false }
+    return str.starts_with(v, "error:")
+}
+
+fn has(arr, target) {
+    let i = 0
+    while i < len(arr) {
+        if arr[i] == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+pub fn sorted(arr) -> any {
+    let out = []
+    let i = 0
+    while i < len(arr) {
+        let v = arr[i]
+        let j = 0
+        while j < len(out) && out[j] < v {
+            j = j + 1
+        }
+        out.push(v)
+        let k = len(out) - 1
+        while k > j {
+            out[k] = out[k - 1]
+            k = k - 1
+        }
+        out[j] = v
+        i = i + 1
+    }
+    return out
+}
+
+pub fn join_path(dir, name) {
+    if dir == "" || dir == "." { return name }
+    if str.ends_with(dir, "/") { return dir + name }
+    return dir + "/" + name
+}
+
+// Directory part of a path ("a/b/c.crush" -> "a/b", "c.crush" -> "").
+pub fn dirname(path) {
+    let i = len(path) - 1
+    while i >= 0 {
+        if str.char_at(path, i) == "/" {
+            return str.substring(path, 0, i)
+        }
+        i = i - 1
+    }
+    return ""
+}
+
+// What code imports for a dependency name: "-" becomes "_".
+pub fn import_name(name) {
+    return str.replace(name, "-", "_")
+}
+
+fn status(verb, msg) -> any {
+    io.eprint(verb + " " + msg)
+}
+
+// Print captured child output. Trailing newlines are trimmed and
+// eprint/print adds one back, so lines survive intact.
+fn forward(text, to_stderr) -> any {
+    let t = str.trim(text)
+    if t == "" { return }
+    if to_stderr {
+        io.eprint(t)
+    } else {
+        io.print(t)
+    }
+    return
+}
+
+// Run argv in dir ("." = current directory) via a fixed sh -c line;
+// every value travels as a positional parameter, never interpolated
+// into the shell string. Returns {exit_code, stdout, stderr};
+// exit_code -1 means the spawn itself failed.
+pub fn exec_in(dir, argv) -> any {
+    if dir == "." || dir == "" {
+        let rest = []
+        let i = 1
+        while i < len(argv) {
+            rest.push(argv[i])
+            i = i + 1
+        }
+        return process.exec(argv[0], rest)
+    }
+    let args = ["-c", "cd \"$1\" && shift && exec \"$@\"", "sh", dir]
+    let i = 0
+    while i < len(argv) {
+        args.push(argv[i])
+        i = i + 1
+    }
+    return process.exec("sh", args)
+}
+
+// Spawn failure (missing binary) as an error line, or null.
+fn spawn_error(r, what) {
+    if r["exit_code"] == -1 {
+        let detail = str.trim(r["stderr"])
+        return err("error: could not run " + what + ": " + detail)
+    }
+    return null
+}
+
+// ---- manifest ----------------------------------------------------------
+
+// Load root/capsule.toml. Returns {doc, name, version, entry,
+// language} or an "error: ..." string.
+pub fn load_manifest(root) -> any {
+    let path = join_path(root, "capsule.toml")
+    if fs.exists(path) == 0 {
+        return err("error: could not find capsule.toml in " + root + nl() + "  (start a package with `squeeze new NAME`, or pass --dir DIR)")
+    }
+    let parsed = toml.toml_parse(fs.read(path))
+    if !parsed["ok"] {
+        return err("error: reading " + path + ": " + conv.to_str(parsed["error"]))
+    }
+    let doc = parsed["value"]
+    if !toml.map_has(doc, "capsule") {
+        return err("error: " + path + " has no [capsule] table")
+    }
+    let cap = doc["capsule"]
+    if !toml.map_has(cap, "name") {
+        return err("error: " + path + " has no capsule name")
+    }
+    let version = "0.0.0"
+    if toml.map_has(cap, "version") { version = cap["version"] }
+    let entry = "src/main.crush"
+    if toml.map_has(cap, "entry") { entry = cap["entry"] }
+    let language = "crush"
+    if toml.map_has(cap, "language") { language = cap["language"] }
+    return {"doc": doc, "name": cap["name"], "version": version, "entry": entry, "language": language}
+}
+
+fn dep_list(doc) -> any {
+    let out = []
+    if !toml.map_has(doc, "dependencies") { return out }
+    if conv.type_of(doc["dependencies"]) != "array" { return out }
+    return doc["dependencies"]
+}
+
+// Insert or replace a dependency map in a parsed manifest.
+// Returns true when an existing dependency was replaced.
+pub fn upsert_dependency(doc, dep) {
+    let deps = dep_list(doc)
+    let replaced = false
+    let i = 0
+    while i < len(deps) {
+        if toml.map_has(deps[i], "name") && deps[i]["name"] == dep["name"] {
+            deps[i] = dep
+            replaced = true
+        }
+        i = i + 1
+    }
+    if !replaced { deps.push(dep) }
+    doc["dependencies"] = deps
+    return replaced
+}
+
+// Remove a dependency by name. Returns true when one was removed.
+pub fn remove_dependency(doc, name) {
+    let deps = dep_list(doc)
+    let kept = []
+    let removed = false
+    let i = 0
+    while i < len(deps) {
+        if toml.map_has(deps[i], "name") && deps[i]["name"] == name {
+            removed = true
+        } else {
+            kept.push(deps[i])
+        }
+        i = i + 1
+    }
+    if removed { doc["dependencies"] = kept }
+    return removed
+}
+
+// Canonical manifest text. Comments and formatting are not kept
+// (no toml_edit in Crush); documented divergence from Rust squeeze.
+pub fn render_manifest(doc) {
+    return toml.toml_stringify(doc)
+}
+
+// Drop a [[git]] entry from capsule.lock text. Returns the new
+// text, the original when the name is absent, or null when the
+// lock does not parse.
+pub fn remove_lock_entry(text, name) -> any {
+    let parsed = toml.toml_parse(text)
+    if !parsed["ok"] { return null }
+    let doc = parsed["value"]
+    if !toml.map_has(doc, "git") { return text }
+    if conv.type_of(doc["git"]) != "array" { return text }
+    let kept = []
+    let removed = false
+    let i = 0
+    while i < len(doc["git"]) {
+        let e = doc["git"][i]
+        if toml.map_has(e, "name") && e["name"] == name {
+            removed = true
+        } else {
+            kept.push(e)
+        }
+        i = i + 1
+    }
+    if !removed { return text }
+    doc["git"] = kept
+    return "# Generated by crush-pkg. Pins git dependencies; commit this file." + nl() + toml.toml_stringify(doc)
+}
+
+// Parse "resolved dep NAME -> PATH" lines from crush-pkg output
+// into a name -> entry-path map.
+pub fn parse_resolved(output) -> any {
+    let found = {}
+    let lines = str.split(output, nl())
+    let i = 0
+    while i < len(lines) {
+        let line = str.trim(lines[i])
+        if str.starts_with(line, "resolved dep ") {
+            let rest = str.substring(line, 13, len(line))
+            let arrow = str.index_of(rest, " -> ")
+            if arrow > 0 {
+                let name = str.substring(rest, 0, arrow)
+                let path = str.substring(rest, arrow + 4, len(rest))
+                found[name] = path
+            }
+        }
+        i = i + 1
+    }
+    return found
+}
+
+// ---- help --------------------------------------------------------------
+
+pub fn global_help() {
+    let n = nl()
+    return "squeeze -- Crush's cargo: create, build, run and test Crush programs" + n + n + "usage: squeeze [options] <command> [args]" + n + "       squeeze [options]          (same as `squeeze run`)" + n + n + "commands:" + n + "  new NAME [--cli|--lib] [--dir DIR]   create a package" + n + "  build [--release]                    compile to target/" + n + "  run [--release] [--fs] [--env] [--time] [-- ARGS...]" + n + "                                       build, then run" + n + "  check                                compile + capability check" + n + "  test [FILTER]                        run tests/*.crush" + n + "  clean                                remove target/" + n + "  add NAME (--git URL (--tag T|--rev R|--branch B) | --path DIR)" + n + "  remove NAME                          remove a dependency" + n + "  fmt [--check]                        format with polish" + n + "  lint                                 lint with polish" + n + n + "options (before the command):" + n + "  --offline            resolve git deps from capsule.lock + cache only" + n + "  --dir DIR            package directory (default: current directory)" + n + "  --crush-pkg PATH     crush-pkg binary (default: crush-pkg on PATH)" + n + "  --crush-run PATH     crush-run binary (default: crush-run on PATH)" + n + "  --polish PATH        polish binary (default: polish on PATH)" + n + "  --version            print version" + n + n + "Exit codes: 0 success, 1 failure, 2 usage; run passes the" + n + "program's exit code through. Every command takes --help."
+}
+
+pub fn command_help(cmd) {
+    let n = nl()
+    if cmd == "new" { return "usage: squeeze new NAME [--cli|--lib] [--dir DIR] [--facet-path DIR]" + n + "  --cli          command-line program, facet as a git dependency" + n + "  --lib          library: src/lib.crush, no main" + n + "  --dir DIR      directory to create (default: ./NAME)" + n + "  --facet-path DIR  with --cli: local facet checkout (path dependency)" }
+    if cmd == "build" { return "usage: squeeze build [--release]" + n + "Compile to target/NAME.cvm1 + target/NAME.casm; --release writes" + n + "to target/release/ instead (same code, no optimisation levels)." }
+    if cmd == "run" { return "usage: squeeze run [--release] [--fs] [--env] [--time] [-- ARGS...]" + n + "Build, then run. ARGS are the program's sys.args(). --fs/--env/" + n + "--time grant those capabilities. Exit code is the program's own." }
+    if cmd == "check" { return "usage: squeeze check" + n + "Compile without writing target/, and compare the capabilities" + n + "the program uses with [capabilities] in capsule.toml." }
+    if cmd == "test" { return "usage: squeeze test [FILTER]" + n + "Compile and run every tests/*.crush in its own process; a test" + n + "passes when it exits 0. FILTER keeps tests whose file name" + n + "contains it. Output is shown only for failures." }
+    if cmd == "clean" { return "usage: squeeze clean" + n + "Remove target/." }
+    if cmd == "add" { return "usage: squeeze add NAME --git URL (--tag T | --rev R | --branch B)" + n + "       squeeze add NAME --path DIR" + n + "Add or replace a dependency in capsule.toml, validated with" + n + "crush-pkg check; a bad dependency changes nothing." }
+    if cmd == "remove" { return "usage: squeeze remove NAME" + n + "Remove a dependency from capsule.toml and capsule.lock." }
+    if cmd == "fmt" { return "usage: squeeze fmt [--check]" + n + "Run polish fmt over src/ and tests/. --check writes nothing" + n + "and exits 1 if any file would change." }
+    if cmd == "lint" { return "usage: squeeze lint" + n + "Run polish lint over src/ and tests/." }
+    return global_help()
+}
+
+fn usage_error(msg) {
+    io.eprint("error: " + msg)
+    io.eprint(global_help())
+    return 2
+}
+
+// ---- shared command plumbing -------------------------------------------
+
+fn offline_args(cfg) -> any {
+    let out = []
+    if cfg["offline"] { out.push("--offline") }
+    return out
+}
+
+fn append_all(argv, extra) -> any {
+    let i = 0
+    while i < len(extra) {
+        argv.push(extra[i])
+        i = i + 1
+    }
+    return argv
+}
+
+// crush-pkg subcommand in the package root; output is status, so it
+// all goes to stderr. Returns the result map or an error string.
+fn pkg_cmd(cfg, root, sub_args) -> any {
+    let argv = append_all([cfg["crush_pkg"]], sub_args)
+    argv = append_all(argv, offline_args(cfg))
+    let r = exec_in(root, argv)
+    let bad = spawn_error(r, cfg["crush_pkg"])
+    if conv.type_of(bad) != "null" { return bad }
+    return r
+}
+
+fn require_crush(manifest, cmd) {
+    if manifest["language"] != "crush" {
+        return err("error: `squeeze " + cmd + "` only applies to Crush-source packages; use `squeeze run`")
+    }
+    return null
+}
+
+// Build via crush-pkg; on --release also copy artifacts into
+// target/release/. Returns 0 or 1.
+fn do_build(cfg, root, manifest, release) {
+    status("Compiling", manifest["name"] + " v" + manifest["version"] + " (" + root + ")")
+    let r = pkg_cmd(cfg, root, ["build"])
+    if is_error(r) {
+        io.eprint(r)
+        return 1
+    }
+    forward(r["stdout"], true)
+    forward(r["stderr"], true)
+    if r["exit_code"] != 0 { return 1 }
+    let dir = "target"
+    let profile = "debug"
+    if release {
+        dir = "target/release"
+        profile = "release"
+        let name = manifest["name"]
+        let cp = exec_in(root, ["sh", "-c", "mkdir -p \"$1\" && cp \"$2\" \"$3\" \"$1/\"", "sh", "target/release", "target/" + name + ".cvm1", "target/" + name + ".casm"])
+        if cp["exit_code"] != 0 {
+            io.eprint("error: copying release artifacts: " + str.trim(cp["stderr"]))
+            return 1
+        }
+    }
+    status("Finished", "`" + profile + "` profile: " + dir + "/" + manifest["name"] + ".cvm1")
+    return 0
+}
+
+// ---- commands ----------------------------------------------------------
+
+fn cmd_new(cfg, args) {
+    let name = ""
+    let kind = ""
+    let dir = ""
+    let facet_path = ""
+    let i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            io.print(command_help("new"))
+            return 0
+        } else if a == "--cli" || a == "--lib" {
+            if kind != "" { return usage_error("--cli and --lib conflict") }
+            kind = a
+        } else if a == "--dir" {
+            if i + 1 >= len(args) { return usage_error("--dir needs a value") }
+            dir = args[i + 1]
+            i = i + 1
+        } else if a == "--facet-path" {
+            if i + 1 >= len(args) { return usage_error("--facet-path needs a value") }
+            facet_path = args[i + 1]
+            i = i + 1
+        } else if str.starts_with(a, "-") {
+            return usage_error("unknown option for new: " + a)
+        } else if name == "" {
+            name = a
+        } else {
+            return usage_error("new takes one NAME")
+        }
+        i = i + 1
+    }
+    if name == "" { return usage_error("new needs a NAME") }
+    if facet_path != "" && kind == "" {
+        return usage_error("--facet-path requires --cli")
+    }
+    let dest = name
+    if dir != "" { dest = dir }
+    if fs.exists(dest) == 1 {
+        io.eprint("error: destination `" + dest + "` already exists")
+        return 1
+    }
+    let argv = [cfg["crush_pkg"], "new", name]
+    if kind != "" { argv.push(kind) }
+    if dir != "" {
+        argv.push("--dir")
+        argv.push(dir)
+    }
+    if facet_path != "" {
+        argv.push("--facet-path")
+        argv.push(facet_path)
+    }
+    let r = exec_in(".", argv)
+    let bad = spawn_error(r, cfg["crush_pkg"])
+    if conv.type_of(bad) != "null" {
+        io.eprint(bad)
+        return 1
+    }
+    forward(r["stdout"], true)
+    forward(r["stderr"], true)
+    if r["exit_code"] != 0 { return 1 }
+    let what = "program"
+    if kind == "--cli" { what = "command-line program" }
+    if kind == "--lib" { what = "library" }
+    status("Created", what + " `" + name + "` package at " + dest)
+    return 0
+}
+
+fn parse_run_args(args) -> any {
+    let opts = {"release": false, "fs": false, "env": false, "time": false, "args": []}
+    let i = 0
+    let passthrough = false
+    while i < len(args) {
+        let a = args[i]
+        if passthrough {
+            opts["args"].push(a)
+        } else if a == "--" {
+            passthrough = true
+        } else if a == "--release" {
+            opts["release"] = true
+        } else if a == "--fs" {
+            opts["fs"] = true
+        } else if a == "--env" {
+            opts["env"] = true
+        } else if a == "--time" {
+            opts["time"] = true
+        } else if a == "--help" || a == "-h" {
+            opts["help"] = true
+        } else {
+            return err("error: unknown option for run: " + a + " (program arguments go after --)")
+        }
+        i = i + 1
+    }
+    return opts
+}
+
+fn cmd_run(cfg, args) {
+    let opts = parse_run_args(args)
+    if is_error(opts) { return usage_error(str.substring(opts, 7, len(opts))) }
+    if toml.map_has(opts, "help") {
+        io.print(command_help("run"))
+        return 0
+    }
+    let root = cfg["dir"]
+    let manifest = load_manifest(root)
+    if is_error(manifest) {
+        io.eprint(manifest)
+        return 1
+    }
+    if manifest["language"] != "crush" {
+        // Script / native capsule: hand it to crush-pkg's runner.
+        status("Running", manifest["entry"] + " (" + manifest["language"] + ")")
+        let argv = [cfg["crush_pkg"], "run"]
+        if opts["fs"] { argv.push("--fs") }
+        if opts["env"] { argv.push("--env") }
+        if opts["time"] { argv.push("--time") }
+        argv = append_all(argv, offline_args(cfg))
+        argv.push("--")
+        argv = append_all(argv, opts["args"])
+        let r = exec_in(root, argv)
+        let bad = spawn_error(r, cfg["crush_pkg"])
+        if conv.type_of(bad) != "null" {
+            io.eprint(bad)
+            return 1
+        }
+        forward(r["stdout"], false)
+        forward(r["stderr"], true)
+        return r["exit_code"]
+    }
+    let built = do_build(cfg, root, manifest, opts["release"])
+    if built != 0 { return built }
+    let dir = "target"
+    if opts["release"] { dir = "target/release" }
+    let cvm1 = dir + "/" + manifest["name"] + ".cvm1"
+    let shown = cvm1
+    if len(opts["args"]) > 0 {
+        shown = shown + " " + str.join(opts["args"], " ")
+    }
+    status("Running", "`" + shown + "`")
+    let argv = [cfg["crush_run"], "run"]
+    if opts["fs"] {
+        argv.push("--fs")
+        argv.push("--fs-root")
+        argv.push(".")
+    }
+    if opts["env"] { argv.push("--env") }
+    if opts["time"] { argv.push("--time") }
+    argv.push(cvm1)
+    argv.push("--")
+    argv = append_all(argv, opts["args"])
+    let r = exec_in(root, argv)
+    let bad = spawn_error(r, cfg["crush_run"])
+    if conv.type_of(bad) != "null" {
+        io.eprint(bad)
+        return 1
+    }
+    forward(r["stdout"], false)
+    forward(r["stderr"], true)
+    return r["exit_code"]
+}
+
+fn cmd_build(cfg, args) {
+    let release = false
+    let i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "--release" {
+            release = true
+        } else if a == "--help" || a == "-h" {
+            io.print(command_help("build"))
+            return 0
+        } else {
+            return usage_error("unknown option for build: " + a)
+        }
+        i = i + 1
+    }
+    let root = cfg["dir"]
+    let manifest = load_manifest(root)
+    if is_error(manifest) {
+        io.eprint(manifest)
+        return 1
+    }
+    let bad = require_crush(manifest, "build")
+    if conv.type_of(bad) != "null" {
+        io.eprint(bad)
+        return 1
+    }
+    return do_build(cfg, root, manifest, release)
+}
+
+fn cmd_check(cfg, args) {
+    let i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            io.print(command_help("check"))
+            return 0
+        }
+        return usage_error("unknown option for check: " + a)
+    }
+    let root = cfg["dir"]
+    let manifest = load_manifest(root)
+    if is_error(manifest) {
+        io.eprint(manifest)
+        return 1
+    }
+    let bad = require_crush(manifest, "check")
+    if conv.type_of(bad) != "null" {
+        io.eprint(bad)
+        return 1
+    }
+    status("Checking", manifest["name"] + " v" + manifest["version"] + " (" + root + ")")
+    let r = pkg_cmd(cfg, root, ["check"])
+    if is_error(r) {
+        io.eprint(r)
+        return 1
+    }
+    forward(r["stdout"], true)
+    forward(r["stderr"], true)
+    if r["exit_code"] != 0 { return 1 }
+    status("Finished", "check")
+    return 0
+}
+
+fn cmd_clean(cfg, args) {
+    let i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            io.print(command_help("clean"))
+            return 0
+        }
+        return usage_error("unknown option for clean: " + a)
+    }
+    let root = cfg["dir"]
+    let manifest = load_manifest(root)
+    if is_error(manifest) {
+        io.eprint(manifest)
+        return 1
+    }
+    if fs.exists(join_path(root, "target")) == 1 {
+        let r = exec_in(root, ["sh", "-c", "rm -rf -- \"$1\"", "sh", "target"])
+        if r["exit_code"] != 0 {
+            io.eprint("error: removing target: " + str.trim(r["stderr"]))
+            return 1
+        }
+        status("Removed", "target")
+    }
+    return 0
+}
+
+// ---- test --------------------------------------------------------------
+
+// Absolute path of the package root, via sh pwd (positional only).
+fn abs_root(root) {
+    let r = exec_in(root, ["sh", "-c", "pwd"])
+    return str.trim(r["stdout"])
+}
+
+fn cmd_test(cfg, args) {
+    let filter = ""
+    let i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            io.print(command_help("test"))
+            return 0
+        } else if str.starts_with(a, "-") {
+            return usage_error("unknown option for test: " + a)
+        } else if filter == "" {
+            filter = a
+        } else {
+            return usage_error("test takes at most one FILTER")
+        }
+        i = i + 1
+    }
+    let root = cfg["dir"]
+    let manifest = load_manifest(root)
+    if is_error(manifest) {
+        io.eprint(manifest)
+        return 1
+    }
+    let bad = require_crush(manifest, "test")
+    if conv.type_of(bad) != "null" {
+        io.eprint(bad)
+        return 1
+    }
+    let tests_dir = join_path(root, "tests")
+    let files = []
+    if fs.exists(tests_dir) == 1 {
+        let names = sorted(fs.list(tests_dir))
+        let j = 0
+        while j < len(names) {
+            let name = names[j]
+            if str.ends_with(name, ".crush") && fs.is_file(join_path(tests_dir, name)) == 1 {
+                if filter == "" || str.contains(name, filter) {
+                    files.push(name)
+                }
+            }
+            j = j + 1
+        }
+    }
+    status("Testing", manifest["name"] + " v" + manifest["version"] + " (" + root + ")")
+    // Resolve dependencies once, up front: crush-pkg check prints
+    // where each dependency's entry resolved to.
+    let check = pkg_cmd(cfg, root, ["check"])
+    if is_error(check) {
+        io.eprint(check)
+        return 1
+    }
+    if check["exit_code"] != 0 {
+        forward(check["stdout"], true)
+        forward(check["stderr"], true)
+        io.eprint("error: dependency resolution failed (crush-pkg check)")
+        return 1
+    }
+    let resolved = parse_resolved(check["stdout"])
+    // Import shims: `import NAME` must find NAME.crush on the search
+    // path, so link each package's entry under its import name, and
+    // put each entry's directory on the path for sibling imports.
+    let link_dir = "target/squeeze-test-links"
+    if fs.exists(join_path(root, link_dir)) == 0 {
+        if fs.exists(join_path(root, "target")) == 1 {
+            fs.mkdir(join_path(root, link_dir))
+        } else {
+            let mkdir = exec_in(root, ["sh", "-c", "mkdir -p \"$1\"", "sh", link_dir])
+            if mkdir["exit_code"] != 0 {
+                io.eprint("error: creating " + link_dir + ": " + str.trim(mkdir["stderr"]))
+                return 1
+            }
+        }
+    }
+    let abs = abs_root(root)
+    let lib_args = ["-L", link_dir, "-L", "src"]
+    let self_link = link_dir + "/" + import_name(manifest["name"]) + ".crush"
+    let ln = exec_in(root, ["ln", "-sf", abs + "/" + manifest["entry"], self_link])
+    if ln["exit_code"] != 0 {
+        io.eprint("error: linking package entry: " + str.trim(ln["stderr"]))
+        return 1
+    }
+    let dep_names = sorted(collections.keys(resolved))
+    let d = 0
+    while d < len(dep_names) {
+        let dep = dep_names[d]
+        let entry_path = resolved[dep]
+        let link = link_dir + "/" + import_name(dep) + ".crush"
+        let r = exec_in(root, ["ln", "-sf", entry_path, link])
+        if r["exit_code"] != 0 {
+            io.eprint("error: linking dependency " + dep + ": " + str.trim(r["stderr"]))
+            return 1
+        }
+        let entry_dir = dirname(entry_path)
+        if entry_dir != "" {
+            lib_args.push("-L")
+            lib_args.push(entry_dir)
+        }
+        d = d + 1
+    }
+    io.print("")
+    let noun = "tests"
+    if len(files) == 1 { noun = "test" }
+    io.print("running " + conv.to_str(len(files)) + " " + noun)
+    let failures = []
+    let f = 0
+    while f < len(files) {
+        let shown = "tests/" + files[f]
+        let argv = append_all([cfg["crush_run"], "run"], lib_args)
+        argv.push(shown)
+        let r = exec_in(root, argv)
+        if r["exit_code"] == 0 {
+            io.print("test " + shown + " ... ok")
+        } else {
+            io.print("test " + shown + " ... FAILED")
+            let text = r["stdout"] + r["stderr"]
+            failures.push({"name": shown, "text": str.trim(text), "code": r["exit_code"]})
+        }
+        f = f + 1
+    }
+    if len(failures) > 0 {
+        io.print("")
+        io.print("failures:")
+        let k = 0
+        while k < len(failures) {
+            io.print("")
+            io.print("---- " + failures[k]["name"] + " ----")
+            if failures[k]["text"] != "" { io.print(failures[k]["text"]) }
+            io.print("(exited with status " + conv.to_str(failures[k]["code"]) + ")")
+            k = k + 1
+        }
+    }
+    let passed = len(files) - len(failures)
+    let verdict = "ok"
+    if len(failures) > 0 { verdict = "FAILED" }
+    io.print("")
+    io.print("test result: " + verdict + ". " + conv.to_str(passed) + " passed; " + conv.to_str(len(failures)) + " failed")
+    io.print("")
+    if len(failures) > 0 { return 1 }
+    return 0
+}
+
+// ---- add / remove ------------------------------------------------------
+
+fn write_manifest(root, doc) {
+    fs.write(join_path(root, "capsule.toml"), render_manifest(doc))
+    return
+}
+
+// Validate the edited manifest with crush-pkg check; on failure
+// restore the original manifest and lock text. Returns 0 or 1.
+fn validate_or_rollback(cfg, root, orig_manifest, orig_lock) {
+    let r = pkg_cmd(cfg, root, ["check"])
+    if is_error(r) {
+        fs.write(join_path(root, "capsule.toml"), orig_manifest)
+        io.eprint(r)
+        return 1
+    }
+    if r["exit_code"] != 0 {
+        fs.write(join_path(root, "capsule.toml"), orig_manifest)
+        let lock_path = join_path(root, "capsule.lock")
+        if conv.type_of(orig_lock) != "null" {
+            fs.write(lock_path, orig_lock)
+        } else if fs.exists(lock_path) == 1 {
+            let rm = exec_in(root, ["sh", "-c", "rm -f -- \"$1\"", "sh", "capsule.lock"])
+            if rm["exit_code"] != 0 {
+                io.eprint("error: rolling back capsule.lock: " + str.trim(rm["stderr"]))
+            }
+        }
+        forward(r["stdout"], true)
+        forward(r["stderr"], true)
+        io.eprint("error: dependency did not validate; capsule.toml unchanged")
+        return 1
+    }
+    return 0
+}
+
+fn read_lock_text(root) -> any {
+    let lock_path = join_path(root, "capsule.lock")
+    if fs.exists(lock_path) == 0 { return null }
+    return fs.read(lock_path)
+}
+
+fn cmd_add(cfg, args) {
+    let name = ""
+    let git = ""
+    let tag = ""
+    let rev = ""
+    let branch = ""
+    let path = ""
+    let i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            io.print(command_help("add"))
+            return 0
+        } else if a == "--git" || a == "--tag" || a == "--rev" || a == "--branch" || a == "--path" {
+            if i + 1 >= len(args) { return usage_error(a + " needs a value") }
+            let v = args[i + 1]
+            if a == "--git" { git = v }
+            if a == "--tag" { tag = v }
+            if a == "--rev" { rev = v }
+            if a == "--branch" { branch = v }
+            if a == "--path" { path = v }
+            i = i + 1
+        } else if str.starts_with(a, "-") {
+            return usage_error("unknown option for add: " + a)
+        } else if name == "" {
+            name = a
+        } else {
+            return usage_error("add takes one NAME")
+        }
+        i = i + 1
+    }
+    if name == "" { return usage_error("add needs a NAME") }
+    let refs = 0
+    if tag != "" { refs = refs + 1 }
+    if rev != "" { refs = refs + 1 }
+    if branch != "" { refs = refs + 1 }
+    if path != "" && git != "" {
+        return usage_error("--path and --git conflict")
+    }
+    if path == "" && git == "" {
+        return usage_error("add needs --git URL or --path DIR")
+    }
+    if git != "" && refs != 1 {
+        return usage_error("a git dependency needs exactly one of --tag, --rev, --branch")
+    }
+    if path != "" && refs > 0 {
+        return usage_error("--tag/--rev/--branch require --git")
+    }
+    let root = cfg["dir"]
+    let manifest = load_manifest(root)
+    if is_error(manifest) {
+        io.eprint(manifest)
+        return 1
+    }
+    if import_name(name) == import_name(manifest["name"]) {
+        io.eprint("error: `" + name + "` is this package's own name; a package can't depend on itself")
+        return 1
+    }
+    let dep = {"name": name}
+    let what = ""
+    if path != "" {
+        let dep_manifest = join_path(join_path(root, path), "capsule.toml")
+        if fs.exists(dep_manifest) == 0 {
+            io.eprint("error: --path " + path + ": no capsule.toml there")
+            return 1
+        }
+        dep["path"] = path
+        what = "path " + path
+    } else {
+        dep["git"] = git
+        if tag != "" {
+            dep["tag"] = tag
+            what = git + " tag " + tag
+        }
+        if rev != "" {
+            dep["rev"] = rev
+            what = git + " rev " + rev
+        }
+        if branch != "" {
+            dep["branch"] = branch
+            what = git + " branch " + branch
+        }
+        status("Updating", git)
+    }
+    let orig_manifest = fs.read(join_path(root, "capsule.toml"))
+    let orig_lock = read_lock_text(root)
+    let replaced = upsert_dependency(manifest["doc"], dep)
+    write_manifest(root, manifest["doc"])
+    let valid = validate_or_rollback(cfg, root, orig_manifest, orig_lock)
+    if valid != 0 { return valid }
+    let verb = "Adding"
+    if replaced { verb = "Replacing" }
+    status(verb, name + " (" + what + ")")
+    status("Note", "use it with `import " + import_name(name) + "` (or `import " + import_name(name) + " { fn_name }`)")
+    return 0
+}
+
+fn cmd_remove(cfg, args) {
+    let name = ""
+    let i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            io.print(command_help("remove"))
+            return 0
+        } else if str.starts_with(a, "-") {
+            return usage_error("unknown option for remove: " + a)
+        } else if name == "" {
+            name = a
+        } else {
+            return usage_error("remove takes one NAME")
+        }
+        i = i + 1
+    }
+    if name == "" { return usage_error("remove needs a NAME") }
+    let root = cfg["dir"]
+    let manifest = load_manifest(root)
+    if is_error(manifest) {
+        io.eprint(manifest)
+        return 1
+    }
+    if !remove_dependency(manifest["doc"], name) {
+        io.eprint("error: dependency `" + name + "` is not in " + join_path(root, "capsule.toml"))
+        return 1
+    }
+    write_manifest(root, manifest["doc"])
+    let lock_text = read_lock_text(root)
+    if conv.type_of(lock_text) != "null" {
+        let edited = remove_lock_entry(lock_text, name)
+        if conv.type_of(edited) == "null" {
+            io.eprint("error: capsule.lock does not parse; dependency removed from capsule.toml only")
+            return 1
+        }
+        if conv.to_str(edited) != lock_text {
+            fs.write(join_path(root, "capsule.lock"), edited)
+        }
+    }
+    status("Removing", name)
+    return 0
+}
+
+// ---- fmt / lint --------------------------------------------------------
+
+fn collect_crush(root, dir, out) -> any {
+    let full = join_path(root, dir)
+    if fs.exists(full) == 0 { return out }
+    let names = sorted(fs.list(full))
+    let i = 0
+    while i < len(names) {
+        let rel = dir + "/" + names[i]
+        if fs.is_file(join_path(root, rel)) == 1 {
+            if str.ends_with(names[i], ".crush") { out.push(rel) }
+        } else {
+            out = collect_crush(root, rel, out)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn cmd_polish(cfg, args, mode) {
+    let check = false
+    let i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            io.print(command_help(mode))
+            return 0
+        } else if a == "--check" && mode == "fmt" {
+            check = true
+        } else {
+            return usage_error("unknown option for " + mode + ": " + a)
+        }
+        i = i + 1
+    }
+    let root = cfg["dir"]
+    let manifest = load_manifest(root)
+    if is_error(manifest) {
+        io.eprint(manifest)
+        return 1
+    }
+    let files = []
+    files = collect_crush(root, "src", files)
+    files = collect_crush(root, "tests", files)
+    files = sorted(files)
+    if len(files) == 0 {
+        status("Finished", "no .crush files under src/ or tests/")
+        return 0
+    }
+    let probe = exec_in(".", ["sh", "-c", "command -v \"$1\"", "sh", cfg["polish"]])
+    if probe["exit_code"] != 0 {
+        io.eprint("error: `squeeze " + mode + "` needs polish, the Crush formatter and linter, and it is not installed" + nl() + "  install it from https://github.com/nixpt/polish and put `scripts/polish` on PATH as" + nl() + "  `polish`, or pass --polish /path/to/polish")
+        return 1
+    }
+    let argv = [cfg["polish"], mode]
+    if check { argv.push("--check") }
+    argv = append_all(argv, files)
+    let r = exec_in(root, argv)
+    let bad = spawn_error(r, cfg["polish"])
+    if conv.type_of(bad) != "null" {
+        io.eprint(bad)
+        return 1
+    }
+    forward(r["stdout"], false)
+    forward(r["stderr"], true)
+    return r["exit_code"]
+}
+
+// ---- dispatch ----------------------------------------------------------
+
+fn main() {
+    let args = sys.args()
+    let cfg = {"crush_pkg": "crush-pkg", "crush_run": "crush-run", "polish": "polish", "offline": false, "dir": "."}
+    let i = 0
+    let command = ""
+    while i < len(args) {
+        let a = args[i]
+        if a == "--offline" {
+            cfg["offline"] = true
+        } else if a == "--crush-pkg" || a == "--crush-run" || a == "--polish" || a == "--dir" {
+            if i + 1 >= len(args) {
+                sys.exit(usage_error(a + " needs a value"))
+                return
+            }
+            let v = args[i + 1]
+            if a == "--crush-pkg" { cfg["crush_pkg"] = v }
+            if a == "--crush-run" { cfg["crush_run"] = v }
+            if a == "--polish" { cfg["polish"] = v }
+            if a == "--dir" { cfg["dir"] = v }
+            i = i + 1
+        } else if a == "--help" || a == "-h" {
+            io.print(global_help())
+            return
+        } else if a == "--version" {
+            io.print("squeeze 0.1.0")
+            return
+        } else if str.starts_with(a, "-") {
+            sys.exit(usage_error("unknown option: " + a))
+            return
+        } else {
+            command = a
+            i = i + 1
+            break
+        }
+        i = i + 1
+    }
+    let rest = []
+    while i < len(args) {
+        rest.push(args[i])
+        i = i + 1
+    }
+    let code = 0
+    if command == "" || command == "run" {
+        code = cmd_run(cfg, rest)
+    } else if command == "new" {
+        code = cmd_new(cfg, rest)
+    } else if command == "build" {
+        code = cmd_build(cfg, rest)
+    } else if command == "check" {
+        code = cmd_check(cfg, rest)
+    } else if command == "test" {
+        code = cmd_test(cfg, rest)
+    } else if command == "clean" {
+        code = cmd_clean(cfg, rest)
+    } else if command == "add" {
+        code = cmd_add(cfg, rest)
+    } else if command == "remove" {
+        code = cmd_remove(cfg, rest)
+    } else if command == "fmt" {
+        code = cmd_polish(cfg, rest, "fmt")
+    } else if command == "lint" {
+        code = cmd_polish(cfg, rest, "lint")
+    } else if command == "help" {
+        if len(rest) > 0 {
+            io.print(command_help(rest[0]))
+        } else {
+            io.print(global_help())
+        }
+        code = 0
+    } else {
+        code = usage_error("unknown command: " + command)
+    }
+    sys.exit(code)
+    return
+}

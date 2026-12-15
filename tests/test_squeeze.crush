@@ -1,0 +1,75 @@
+import squeeze { squeeze_import_name, squeeze_dirname, squeeze_join_path, squeeze_upsert_dependency, squeeze_remove_dependency, squeeze_render_manifest, squeeze_remove_lock_entry, squeeze_parse_resolved, squeeze_command_help }
+import toml
+import crush_test { suite_new, suite_test, suite_covers, suite_run, assert_eq, assert_true, assert_false, assert_contains }
+
+fn main() {
+    let s = suite_new("squeeze.crush", "tests/test_squeeze.crush")
+    suite_covers(s, "squeeze_import_name")
+    suite_covers(s, "squeeze_dirname")
+    suite_covers(s, "squeeze_join_path")
+    suite_covers(s, "squeeze_upsert_dependency")
+    suite_covers(s, "squeeze_remove_dependency")
+    suite_covers(s, "squeeze_render_manifest")
+    suite_covers(s, "squeeze_remove_lock_entry")
+    suite_covers(s, "squeeze_parse_resolved")
+    suite_covers(s, "squeeze_command_help")
+
+    suite_test(s, "paths and import names", || {
+        assert_eq(squeeze_import_name("my-lib"), "my_lib", "dash becomes underscore")
+        assert_eq(squeeze_dirname("a/b/c.crush"), "a/b", "dirname nested")
+        assert_eq(squeeze_dirname("c.crush"), "", "dirname bare")
+        assert_eq(squeeze_join_path(".", "capsule.toml"), "capsule.toml", "join dot")
+        assert_eq(squeeze_join_path("app", "capsule.toml"), "app/capsule.toml", "join dir")
+        assert_eq(squeeze_join_path("app/", "x"), "app/x", "join trailing slash")
+    })
+
+    suite_test(s, "upsert adds then replaces a dependency", || {
+        let parsed = toml.toml_parse("[capsule]\nname = \"app\"\n")
+        let doc = parsed["value"]
+        let replaced = squeeze_upsert_dependency(doc, {"name": "hello", "path": "../hello"})
+        assert_false(replaced, "first add is not a replace")
+        let again = squeeze_upsert_dependency(doc, {"name": "hello", "git": "https://example.invalid/hello", "tag": "v0.1.0"})
+        assert_true(again, "second add replaces")
+        assert_eq(len(doc["dependencies"]), 1, "still one dependency")
+        let text = squeeze_render_manifest(doc)
+        assert_contains(text, "[[dependencies]]", "rendered table")
+        assert_contains(text, "tag = \"v0.1.0\"", "rendered tag")
+    })
+
+    suite_test(s, "remove dependency by name", || {
+        let parsed = toml.toml_parse("[capsule]\nname = \"app\"\n\n[[dependencies]]\nname = \"hello\"\npath = \"../hello\"\n\n[[dependencies]]\nname = \"world\"\npath = \"../world\"\n")
+        let doc = parsed["value"]
+        assert_true(squeeze_remove_dependency(doc, "hello"), "removed hello")
+        assert_eq(len(doc["dependencies"]), 1, "one left")
+        assert_eq(doc["dependencies"][0]["name"], "world", "world kept")
+        assert_false(squeeze_remove_dependency(doc, "nope"), "unknown dep not removed")
+    })
+
+    suite_test(s, "lock entry removal keeps the rest", || {
+        let lock = "version = 1\n\n[[git]]\nname = \"graph\"\nurl = \"u1\"\nref = \"tag:v0.1.0\"\nrev = \"aaa\"\n\n[[git]]\nname = \"toml\"\nurl = \"u2\"\nref = \"tag:v0.1.0\"\nrev = \"bbb\"\n"
+        let edited = squeeze_remove_lock_entry(lock, "graph")
+        assert_contains(edited, "name = \"toml\"", "toml kept")
+        assert_false(str.contains(edited, "graph"), "graph gone")
+        assert_eq(squeeze_remove_lock_entry(lock, "nope"), lock, "absent name is a no-op")
+        assert_eq(conv.type_of(squeeze_remove_lock_entry("not = [toml", "x")), "null", "unparseable lock is null")
+    })
+
+    suite_test(s, "resolved dep lines parse", || {
+        let out = "checking app v0.1.0\n  resolved dep hello -> /tmp/hello/src/lib.crush\n  resolved dep my-lib -> /tmp/my-lib/src/lib.crush\ncheck passed"
+        let found = squeeze_parse_resolved(out)
+        assert_eq(found["hello"], "/tmp/hello/src/lib.crush", "hello entry")
+        assert_eq(found["my-lib"], "/tmp/my-lib/src/lib.crush", "my-lib entry")
+        assert_eq(len(collections.keys(found)), 2, "two deps")
+    })
+
+    suite_test(s, "every command has help", || {
+        let cmds = ["new", "build", "run", "check", "test", "clean", "add", "remove", "fmt", "lint"]
+        let i = 0
+        while i < len(cmds) {
+            assert_contains(squeeze_command_help(cmds[i]), "usage: squeeze " + cmds[i], "help for " + cmds[i])
+            i = i + 1
+        }
+    })
+
+    suite_run(s, "squeeze", "")
+}

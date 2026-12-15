@@ -1,0 +1,16 @@
+[capsule]
+name        = "squeeze"
+version     = "0.1.0"
+description = "Native Crush implementation of the squeeze command surface: create, build, run, check, test, clean, add/remove dependencies, fmt/lint, orchestrating crush-pkg and crush-run."
+entry       = "src/cli.crush"
+language    = "crush"
+category    = "dev-tool"
+
+[capabilities]
+required = ["process.exec", "fs.exists", "fs.is_file", "fs.list", "fs.mkdir", "fs.read", "fs.write"]
+optional = []
+
+[[dependencies]]
+name = "toml"
+git = "https://github.com/nixpt/toml-crush"
+tag = "v0.1.0"
