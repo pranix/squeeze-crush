@@ -1,6 +1,6 @@
 [capsule]
 name        = "squeeze"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "Native Crush implementation of the squeeze command surface: create, build, run, check, test, clean, add/remove dependencies, fmt/lint, orchestrating crush-pkg and crush-run."
 entry       = "src/cli.crush"
 language    = "crush"

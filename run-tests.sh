@@ -44,7 +44,7 @@ echo ""
 echo "=== 2. Capability audit: exactly the declared grants ==="
 CAPS_OUT="$("$CRUSH_RUN" caps -L "$ROOT/src" -L "$TOML_SRC" "$ROOT/src/cli.crush" 2>/dev/null)"
 echo "$CAPS_OUT"
-echo "$CAPS_OUT" | grep -qF "    --fs: fs.exists, fs.is_file, fs.list, fs.mkdir, fs.read, fs.write" \
+{ echo "$CAPS_OUT" | grep -qF "    --fs: fs.exists, fs.is_file, fs.list, fs.mkdir, fs.read, fs.write" || { echo "$CAPS_OUT" | grep -qF "    --fs: fs.mkdir, fs.write" && echo "$CAPS_OUT" | grep -qF "    --fs-read-only: fs.exists, fs.is_file, fs.list, fs.read"; }; } \
     || fail "cli.crush must need exactly the six fs grants"
 echo "$CAPS_OUT" | grep -qF "    --process: process.exec" \
     || fail "cli.crush must need exactly --process: process.exec"
